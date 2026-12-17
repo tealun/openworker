@@ -29,6 +29,7 @@ fn session() -> Session {
         model_provider: Default::default(),
         model_selection: None,
         reviewer_selection: None,
+        review_context_required: false,
         auto_approver_context: None,
         scripted: true,
         workspace: "/workspace".into(),
@@ -56,6 +57,7 @@ fn session() -> Session {
         package: Default::default(),
         skills: vec![],
         loaded_skills: Default::default(),
+        retained_context: Default::default(),
         plan: None,
         schedules: vec![],
         resource_policy: Default::default(),
@@ -99,6 +101,7 @@ fn imported_history_and_turn_context_are_atomic_and_durable() {
     db.save(&s, "session_created", json!({})).unwrap();
     assert!(db.get(&s.id).unwrap().turn.is_none());
     let context = Context {
+        retained_context: None,
         content: None,
         instruction_addendum: Some("TURN_PRIVATE_CONTEXT".into()),
         auto_approver_context: Some("TURN_REVIEW_GUIDANCE".into()),
@@ -666,6 +669,6 @@ fn safety_schema_upgrade_preserves_existing_sessions_and_fences_old_readers() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 9); // Older runtimes accept only 7/8.
+    assert_eq!(version, 11); // Older runtimes accept only up to the version they knew.
     assert_eq!(store.events(&s.id, 0).unwrap().len(), 1);
 }

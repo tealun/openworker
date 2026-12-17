@@ -20,22 +20,44 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 #[path = "host_catalog.rs"]
 mod catalog;
+#[cfg(feature = "evaluations")]
+#[path = "host_conversations.rs"]
+mod conversations;
 #[path = "host_development_tools.rs"]
 mod development_tools;
+#[cfg(feature = "evaluations")]
+#[path = "host_evals.rs"]
+mod evals;
 #[cfg(feature = "evaluations")]
 #[path = "host_evaluations.rs"]
 mod evaluations;
 #[cfg(feature = "recording")]
 #[path = "host_evidence.rs"]
 mod evidence;
+#[path = "host_journal.rs"]
+mod journal;
+#[cfg(feature = "evaluations")]
+#[path = "host_judge.rs"]
+mod judge;
+#[path = "host_labels.rs"]
+mod labels;
 #[path = "host_named_lifecycle.rs"]
 mod named_lifecycle;
 #[path = "host_named_types.rs"]
 mod named_types;
 #[path = "host_observability.rs"]
 mod observability;
+#[cfg(feature = "evaluations")]
+#[path = "host_past_runs.rs"]
+mod past_runs;
 #[path = "host_runs.rs"]
 mod runs;
+#[cfg(feature = "evaluations")]
+#[path = "host_trends.rs"]
+mod trends;
+#[cfg(feature = "evaluations")]
+#[path = "host_watch.rs"]
+mod watch;
 
 #[derive(Default)]
 struct Registry {
@@ -118,6 +140,12 @@ pub struct CoworkerConfig {
 pub struct HostConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<crate::RecordingConfig>,
+    /// Eval settings that work with recording off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evals: Option<crate::EvalsConfig>,
+    /// Delete sessions whose last journal entry is older than this many days, once an hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_retention_days: Option<u32>,
     #[serde(default)]
     pub desktop: crate::DesktopOptions,
     pub state_dir: PathBuf,
@@ -147,12 +175,28 @@ pub struct HostProcessConfig {
     pub restart: RestartPolicy,
 }
 pub(crate) struct Host {
+    delivery_started: std::sync::Once,
     #[cfg(feature = "evaluation-export")]
     evaluation_exporter: Option<Arc<crate::evaluation_export::Controller>>,
     #[cfg(feature = "recording")]
     recording: Option<Arc<crate::instrumentation::Recording>>,
     #[cfg(feature = "recording")]
     recording_readers: Arc<tokio::sync::Semaphore>,
+    /// Folder listings that are too large for one message, while their pieces arrive.
+    #[cfg(feature = "evaluations")]
+    score_files: std::sync::Mutex<evals::Uploads>,
+    /// What judge checks spent, and how they went.
+    #[cfg(feature = "evaluations")]
+    judging: std::sync::Mutex<judge::Judging>,
+    /// Rules on agents' live turns, and what they did.
+    #[cfg(feature = "evaluations")]
+    watching: std::sync::Mutex<watch::Watching>,
+    /// Conversations found, claimed and waiting.
+    #[cfg(feature = "evaluations")]
+    conversations: std::sync::Mutex<conversations::Conversations>,
+    journal: std::sync::Mutex<journal::Counts>,
+    /// Label names declared on each agent, and its agent-level labels.
+    labels: std::sync::Mutex<std::collections::BTreeMap<String, labels::AgentLabels>>,
     pub events: broadcast::Sender<openworker_runtime::store::Event>,
     pub gaps: broadcast::Sender<()>,
     pub failed: CancellationToken,
@@ -162,6 +206,7 @@ pub(crate) struct Host {
     tools: RwLock<ToolRegistry>,
     pub callbacks: Arc<crate::callbacks::Bridge>,
     pub provider_callbacks: Arc<crate::provider_callbacks::Bridge>,
+    pub review_callbacks: Arc<crate::review_callbacks::Bridge>,
     pub safety_callbacks: Arc<crate::safety_callbacks::Bridge>,
     catalog: catalog::Catalog,
     integrations: Arc<crate::integrations::Configured>,
@@ -183,7 +228,9 @@ impl HostConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.desktop.tool_fingerprinting
-                || (matches!(self.storage, Storage::Sqlite) && self.sandbox == Sandbox::Off),
+                || (matches!(self.storage, Storage::Sqlite)
+                    && self.sandbox == Sandbox::Off
+                    && !self.desktop.sandbox_owned_runner),
             "toolFingerprinting: false requires local SQLite storage and sandbox: off"
         );
         ensure!(
@@ -194,6 +241,19 @@ impl HostConfig {
             self.telemetry.is_none() || cfg!(feature = "otlp"),
             "Telemetry exporter not included; enable the otlp feature"
         );
+        if let Some(evals) = &self.evals {
+            evals.validate(self.recording.as_ref())?;
+        }
+        if let Some(days) = self.session_retention_days {
+            ensure!(
+                (1..=3650).contains(&days),
+                "sessionRetentionDays is 1 to 3650"
+            );
+            ensure!(
+                matches!(self.storage, Storage::Sqlite),
+                "sessionRetentionDays works with the local journal; this harness keeps its sessions in PostgreSQL"
+            );
+        }
         if let Some(recording) = &self.recording {
             ensure!(
                 cfg!(feature = "recording"),
@@ -234,6 +294,14 @@ impl HostConfig {
                 ensure!(path != &execution, "Recording must use a separate database");
             }
         }
+        ensure!(
+            !self.desktop.sandbox_owned_runner
+                || (cfg!(target_os = "linux")
+                    && self.sandbox == Sandbox::Off
+                    && self.runner.is_some()
+                    && matches!(self.storage, Storage::Sqlite)),
+            "Sandbox-owned mode requires a Linux runner with local SQLite storage"
+        );
         self.desktop.compaction.validate()?;
         self.desktop.safety.validate()?;
         ensure!(
@@ -320,7 +388,6 @@ impl Host {
             || session_dir != &config.state_dir
             || matches!(config.storage, Storage::Postgres { .. })
         {
-            use fs2::FileExt;
             let path = config.state_dir.join("runtime.lock");
             if let Ok(meta) = std::fs::symlink_metadata(&path) {
                 ensure!(
@@ -334,8 +401,7 @@ impl Host {
                 .create(true)
                 .truncate(false)
                 .open(path)?;
-            file.try_lock_exclusive()
-                .context("Another host owns this state directory")?;
+            openworker_runtime::store::lock_state(&config.state_dir, &file)?;
             Some(file)
         } else {
             None
@@ -355,6 +421,7 @@ impl Host {
         let catalog = catalog::Catalog::open(&config.state_dir)?;
         let callbacks = crate::callbacks::Bridge::new();
         let provider_callbacks = crate::provider_callbacks::Bridge::new(callbacks.events.clone());
+        let review_callbacks = crate::review_callbacks::Bridge::new(callbacks.events.clone());
         let safety_callbacks = crate::safety_callbacks::Bridge::new(callbacks.events.clone());
         let mut servers = catalog.servers()?;
         for server in &config.desktop.mcp_servers {
@@ -393,6 +460,9 @@ impl Host {
         #[cfg(feature = "security-adapters")]
         let integration_registry =
             openworker_security_adapters::with_prisma_airs(integration_registry.clone())?;
+        let mut integration_registry = integration_registry.clone();
+        crate::conversation_archive::register(&mut integration_registry, &config.state_dir)?;
+        config.desktop.data_options.validate()?;
         let integrations =
             Arc::new(integration_registry.configure(&config.desktop.integrations, policy)?);
         let mut connections = openworker_runtime::connections::Manager::open(&config.state_dir)?;
@@ -510,7 +580,7 @@ impl Host {
         let controller = started.controller;
         let mut profiles = BTreeMap::new();
         for (c, registry, bundle) in prepared {
-            let mut rt = Runtime::open_instrumented_optional_runner(
+            let mut rt = Runtime::open_instrumented_with_runner_owner(
                 &config.state_dir.join("profiles").join(&bundle.id),
                 &c.bundle,
                 config.runner.as_deref(),
@@ -524,6 +594,7 @@ impl Host {
                     coworker: bundle.id.clone(),
                 })),
                 telemetry.clone(),
+                config.desktop.sandbox_owned_runner,
             )?;
             if flat.contains_key(&bundle.id) || private_profiles.contains(&bundle.id) {
                 Runtime::configure_sdk_session_upgrades(
@@ -554,7 +625,9 @@ impl Host {
                 }
             }
         }
+        let mut restore_delivery = false;
         for s in store.lock().unwrap().list_metadata()? {
+            restore_delivery |= !s.integrations.conversation_sinks.is_empty();
             ensure!(
                 profiles.contains_key(&s.coworker) && s.environment.is_none(),
                 "Host configuration does not cover saved session; use its original execution host"
@@ -563,12 +636,23 @@ impl Host {
         let (events, _) = broadcast::channel(256);
         let (gaps, _) = broadcast::channel(16);
         let host = Arc::new(Self {
+            delivery_started: std::sync::Once::new(),
             #[cfg(feature = "evaluation-export")]
             evaluation_exporter: started.evaluation_exporter,
             #[cfg(feature = "recording")]
             recording: started.recording,
             #[cfg(feature = "recording")]
             recording_readers: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(feature = "evaluations")]
+            score_files: Default::default(),
+            #[cfg(feature = "evaluations")]
+            judging: Default::default(),
+            #[cfg(feature = "evaluations")]
+            watching: Default::default(),
+            #[cfg(feature = "evaluations")]
+            conversations: Default::default(),
+            journal: Default::default(),
+            labels: Default::default(),
             events,
             gaps,
             failed: CancellationToken::new(),
@@ -583,6 +667,7 @@ impl Host {
             tools: RwLock::new(registry),
             callbacks,
             provider_callbacks,
+            review_callbacks,
             safety_callbacks,
             catalog,
             integrations,
@@ -598,6 +683,9 @@ impl Host {
             auto_approval_failures: Default::default(),
             _state_lock: state_lock,
         });
+        if restore_delivery {
+            host.start_conversation_delivery();
+        }
         openworker_runtime::compliance_export::start(
             host.store.clone(),
             config.desktop.compliance_sinks.clone(),
@@ -622,10 +710,24 @@ impl Host {
         });
         *host.task.lock().unwrap() = Some(task);
         runs::spawn_auto_approver(&host);
+        #[cfg(feature = "evaluations")]
+        watch::start(&host);
+        #[cfg(feature = "evaluations")]
+        conversations::start(&host);
+        journal::start(&host);
         for rt in host.runtimes() {
             host.forward_events(&rt);
         }
         Ok(host)
+    }
+    fn start_conversation_delivery(&self) {
+        self.delivery_started.call_once(|| {
+            crate::conversation::start(
+                self.store.clone(),
+                self.integrations.clone(),
+                self.stop.child_token(),
+            )
+        });
     }
     fn runtimes(&self) -> Vec<Arc<Runtime>> {
         self.registry
@@ -756,7 +858,7 @@ impl Host {
                 }
                 let bundle =
                     openworker_runtime::bundle::Bundle::load_with_registry(&c.bundle, &registry)?;
-                let mut runtime = Runtime::open_instrumented_optional_runner(
+                let mut runtime = Runtime::open_instrumented_with_runner_owner(
                     &config.state_dir.join("profiles").join(&bundle.id),
                     &c.bundle,
                     config.runner.as_deref(),
@@ -770,6 +872,7 @@ impl Host {
                         coworker: bundle.id.clone(),
                     })),
                     telemetry.clone(),
+                    config.desktop.sandbox_owned_runner,
                 )?;
                 Runtime::configure_sdk_session_upgrades(
                     &mut runtime,
@@ -1108,9 +1211,15 @@ impl Host {
                 .map_err(|_| anyhow::anyhow!("Invalid provider test configuration"))?;
             let selection = self.connections.resolve(&choice)?;
             let mut model = openworker_runtime::model::Model::new(choice.model, false);
+            if self.config.desktop.sandbox_owned_runner {
+                model = model.with_sandbox_trust()?;
+            }
             model.connection = Some((self.connections.clone(), selection));
             model.probe().await?;
             return Ok(json!({"connected":true}));
+        }
+        if method == "review/context/result" {
+            return self.review_callbacks.respond(p);
         }
         if method == "safety/result" {
             return self.safety_callbacks.respond(p);
@@ -1198,6 +1307,10 @@ impl Host {
                     json!(cfg!(feature = "security-adapters")),
                 );
                 c.insert("compliance".into(), json!(cfg!(feature = "compliance")));
+                c.insert("run_record".into(), json!(cfg!(feature = "evaluations")));
+                c.insert("scorers".into(), json!(cfg!(feature = "evaluations")));
+                c.insert("datasets".into(), json!(cfg!(feature = "evaluations")));
+                c.insert("eval_runner".into(), json!(cfg!(feature = "evaluations")));
                 c.insert(
                     "evaluation_export".into(),
                     json!(cfg!(feature = "evaluation-export")),
@@ -1210,8 +1323,21 @@ impl Host {
                 );
                 c.insert("telemetry_export".into(), json!(cfg!(feature = "otlp")));
                 c.insert("turn_limits".into(), json!(true));
+                c.insert("retained_context".into(), json!(true));
+                c.insert("memory_providers".into(), json!(true));
+                c.insert(
+                    "conversation_sinks".into(),
+                    json!(self
+                        .integrations
+                        .catalog
+                        .conversation_sinks()
+                        .collect::<Vec<_>>()),
+                );
+                let supported = self.store.lock().unwrap().supports_memory_management();
+                c.insert("memory_management".into(), json!(supported));
                 c.insert("turn_context".into(), json!(true));
                 c.insert("application_guidance".into(), json!(true));
+                c.insert("review_context_provider".into(), json!(true));
                 c.insert(
                     "integrations".into(),
                     json!(self.integrations.catalog.catalog()),
@@ -1238,14 +1364,29 @@ impl Host {
                 c.insert("memory_tools".into(), json!(true));
                 c.insert("scheduled_tasks".into(), json!(true));
                 c.insert("coding_tools".into(), json!(true));
-                c.insert("coding_processes".into(), json!(cfg!(target_os = "linux")));
+                c.insert("coding_processes".into(), json!(true));
+                c.insert("local_worktree_registration".into(), json!(true));
                 c.insert("model_providers".into(), json!(true));
                 c.insert("provider_probe".into(), json!(true));
                 c.insert("session_send".into(), json!(true));
+                c.insert("local_application_tool_revisions".into(), json!(true));
+                c.insert("local_tool_policy".into(), json!(true));
                 c.insert("session_state".into(), json!(true));
                 c.insert("session_validate_resume".into(), json!(true));
+                c.insert("session_approval_mode".into(), json!(true));
+                c.insert("future_call_approval_mode".into(), json!(true));
+                c.insert("gemini_api".into(), json!(true));
+                c.insert("session_context_limits".into(), json!(true));
+                c.insert("session_steering".into(), json!(true));
+                c.insert("custom_question_answers".into(), json!(true));
+                c.insert(
+                    "sandbox_owned_runner".into(),
+                    json!(self.config.desktop.sandbox_owned_runner),
+                );
+                c.insert("approval_refusal_reason".into(), json!(true));
                 c.insert("application_callbacks".into(), json!(true));
                 c.insert("application_tool_images".into(), json!(true));
+                c.insert("application_tool_failures".into(), json!(true));
                 c.insert("provider_access_tokens".into(), json!(true));
                 c.insert(
                     "guardrails".into(),
@@ -1280,7 +1421,35 @@ impl Host {
                     .update_access_token(name, crate::provider_callbacks::parse_token(&p)?)?;
                 return Ok(json!({"updated":true}));
             }
-            "provider/set" => return self.connections.set_provider(p),
+            "provider/set" => {
+                if let Some(name) = p["credentials"].get("api_key_env") {
+                    let name = name
+                        .as_str()
+                        .filter(|name| {
+                            !name.is_empty()
+                                && name.len() <= 128
+                                && name.bytes().all(|c| {
+                                    c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'
+                                })
+                        })
+                        .context("Invalid sandbox provider environment reference")?;
+                    ensure!(
+                        self.config.desktop.sandbox_owned_runner
+                            && p["credentials"]
+                                .as_object()
+                                .is_some_and(|values| values.len() == 1),
+                        "Provider environment references require sandbox-owned execution"
+                    );
+                    p["credentials"] = json!({"api_key":std::env::var(name).context("Provider key is missing in the sandbox")?,"storage":"memory"});
+                }
+                return self.connections.set_provider(p);
+            }
+            "provider/key/override" => {
+                let name = openworker_runtime::runtime::text(&p, "name", 64)?;
+                let key = openworker_runtime::runtime::text(&p, "api_key", 4096)?;
+                self.connections.override_secure_key(name, key)?;
+                return Ok(json!({"updated":true}));
+            }
             "provider/list" | "connection/list" => return self.connections.list(),
             "connection/set" => {
                 if let Some(object) = p.as_object_mut() {
@@ -1449,6 +1618,65 @@ impl Host {
                 .context("No agent registered; create an agent first")?
         };
         let rt = self.runtime(&coworker)?;
+        if method == "session/review-context" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            let owner = openworker_runtime::runtime::text(&p, "owner", 100)?;
+            rt.bind_review_context(sid, self.review_callbacks.provider(owner))?;
+            return Ok(json!({"bound":true}));
+        }
+        if method == "session/local-tool-policy" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            let names: Vec<String> = serde_json::from_value(p["callbacks"].clone())?;
+            let tools = self.catalog.tools()?;
+            ensure!(
+                names
+                    .iter()
+                    .all(|name| tools.iter().any(|t| t.qualified_name == *name)),
+                "Expected registered application callbacks"
+            );
+            rt.set_local_tool_policy(sid, names.into_iter().collect(), p["own_processes"] == true)?;
+            return Ok(json!({}));
+        }
+        if method == "session/enable-local-memory" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            let scope = openworker_runtime::runtime::text(&p, "scope", 128)?;
+            rt.enable_local_memory(sid, scope)?;
+            return Ok(json!({}));
+        }
+        if method == "session/conversation-health" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            return self.store.lock().unwrap().conversation_health(sid);
+        }
+        if method == "session/memory" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            let command = serde_json::from_value(p["command"].clone())
+                .context("Invalid application memory command")?;
+            // Do not serialize other sessions behind provider network I/O.
+            // The store synchronizes built-in memory transactions.
+            drop(_admission);
+            let bank = rt.manage_session_memory(sid, command).await?;
+            let mut entries: Vec<_> = bank.entries.into_values().collect();
+            entries.sort_by_key(|entry| entry.revision);
+            return Ok(
+                json!({"initialized": bank.initialized, "revision": bank.revision, "entries": entries}),
+            );
+        }
+        if method == "session/approval-mode" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            let mode = serde_json::from_value(p["mode"].clone())?;
+            if p["future_calls"] == true {
+                rt.set_future_call_approval_mode(sid, mode)?;
+            } else {
+                rt.set_approval_mode(sid, mode)?;
+            }
+            return Ok(json!({"mode":mode}));
+        }
+        if method == "session/worktree/register" {
+            let sid = openworker_runtime::runtime::text(&p, "session_id", 80)?;
+            let project = openworker_runtime::runtime::text(&p, "project_root", 4096)?;
+            rt.register_local_worktree(sid, std::path::Path::new(project))?;
+            return Ok(json!({"registered":true}));
+        }
         if method == "session/create" {
             ensure!(
                 !self
@@ -1506,7 +1734,19 @@ impl Host {
                 .remove("coworker");
         }
         let sid = p["session_id"].as_str().map(str::to_owned);
+        if method == "session/compact" {
+            // Summary providers and guardrails can await application callbacks.
+            drop(_admission);
+            return Box::pin(rt.dispatch(method, p)).await;
+        }
+        let start_delivery = method == "session/create"
+            && p["data_options"]["conversationSinks"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty());
         let mut result = Box::pin(rt.dispatch(method, p)).await?;
+        if start_delivery {
+            self.start_conversation_delivery();
+        }
         if method == "session/attach" {
             if let Some(sid) = sid {
                 let s = self.store.lock().unwrap().metadata(&sid)?;

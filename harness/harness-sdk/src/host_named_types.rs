@@ -40,6 +40,7 @@ pub(super) fn scoped_agent(
         }
     }
     agent.planning = false;
+    agent.data_options = Default::default();
     agent.memory = false;
     agent.memory_scope = None;
     agent.scheduling = false;
@@ -222,7 +223,7 @@ impl Host {
                     let bundle = openworker_runtime::bundle::Bundle::load_with_registry(
                         &c.bundle, &registry,
                     )?;
-                    let mut runtime = Runtime::open_instrumented_optional_runner(
+                    let mut runtime = Runtime::open_instrumented_with_runner_owner(
                         &config.state_dir.join("profiles").join(&bundle.id),
                         &c.bundle,
                         config.runner.as_deref(),
@@ -236,6 +237,11 @@ impl Host {
                             coworker: bundle.id.clone(),
                         })),
                         telemetry,
+                        config.desktop.sandbox_owned_runner,
+                    )?;
+                    Runtime::configure_sdk_session_upgrades(
+                        &mut runtime,
+                        crate::session_upgrade::PUBLISHED_EXECUTABLE_DIGESTS,
                     )?;
                     Runtime::configure_sdk_session_upgrades(
                         &mut runtime,

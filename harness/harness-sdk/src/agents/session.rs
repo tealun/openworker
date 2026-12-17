@@ -103,6 +103,7 @@ impl Interruption {
 pub enum Response {
     Approve(ApprovalDecision),
     Deny,
+    DenyWithReason(String),
     Answer(String),
     /// Leave it pending; the run returns `Interrupted`.
     Defer,
@@ -127,6 +128,8 @@ pub struct RunResult {
     pub interruptions: Vec<Interruption>,
     /// Stable ID of the submitted input; reuse it to retry after `OutcomeUnknown`.
     pub submission_id: Option<String>,
+    /// The engine's ID of the turn this run was; pass it to `observability` reads.
+    pub turn_id: Option<String>,
     /// Lead session's journal cursor when the run returned.
     pub cursor: i64,
     /// Team board at the end of the run, for sessions with subagents.
@@ -134,7 +137,7 @@ pub struct RunResult {
     pub provider_error: Option<openworker_runtime::provider::Diagnostic>,
 }
 impl RunResult {
-    fn from_wire(v: &Value) -> Self {
+    pub(crate) fn from_wire(v: &Value) -> Self {
         let status = match v["status"].as_str().unwrap_or("") {
             "completed" => RunStatus::Completed,
             "interrupted" => RunStatus::Interrupted,
@@ -152,6 +155,7 @@ impl RunResult {
                 .filter_map(Interruption::from_wire)
                 .collect(),
             submission_id: v["submission_id"].as_str().map(str::to_owned),
+            turn_id: v["turn_id"].as_str().map(str::to_owned),
             cursor: v["cursor"].as_i64().unwrap_or(0),
             board: v.get("board").filter(|b| !b.is_null()).cloned(),
             provider_error: serde_json::from_value(v["provider_error"].clone()).ok(),
@@ -647,6 +651,9 @@ impl Session {
         if let Some(output) = options.output {
             parameters["output"] = json!(output);
         }
+        if let Some(labels) = options.labels {
+            parameters["labels"] = json!(labels);
+        }
         let started = self.client.request("session/send", parameters).await?;
         Ok(Run::new(
             self.clone(),
@@ -746,6 +753,13 @@ impl Session {
         Self::create_options(client, options).await
     }
     pub(crate) async fn create_options(client: HarnessClient, options: Value) -> Result<Self> {
+        if options.get("data_options").is_some()
+            && client.info()["capabilities"]["memory_providers"] != true
+        {
+            return Err(crate::Error::InvalidInput(
+                "Update the host to configure memory and conversation sinks".into(),
+            ));
+        }
         if options.get("integrations").is_some()
             && !client.info()["capabilities"]["integrations"].is_object()
         {
@@ -815,6 +829,15 @@ impl Session {
             .team
             .as_ref()
             .map(|t| Team::new(self.client.clone(), t.team_id.clone()))
+    }
+    /// Aggregate outbox state. Sent counts destinations with an acknowledged cursor.
+    pub async fn conversation_health(&self) -> Result<Value> {
+        self.client
+            .request(
+                "session/conversation-health",
+                json!({"session_id":self.id()}),
+            )
+            .await
     }
     /// Current durable state of the lead session.
     pub async fn snapshot(&self) -> Result<Value> {
@@ -889,7 +912,7 @@ impl Session {
         let id = options
             .submission_id
             .unwrap_or_else(|| openworker_runtime::id("sub"));
-        let value=self.client.request("session/send",json!({"session_id":self.id(),"submission_id":id,"input":{"content":parts},"limits":options.limits,"safety":options.safety,"instruction_addendum":options.instruction_addendum,"auto_approver_context":options.auto_approver_context,"compaction":options.compaction,"output":options.output})).await?;
+        let value=self.client.request("session/send",json!({"session_id":self.id(),"submission_id":id,"input":{"content":parts},"limits":options.limits,"safety":options.safety,"instruction_addendum":options.instruction_addendum,"auto_approver_context":options.auto_approver_context,"compaction":options.compaction,"output":options.output,"labels":options.labels})).await?;
         Ok(Run::new(
             self.clone(),
             id,
@@ -1060,6 +1083,15 @@ impl Session {
             (InterruptionKind::Approval { .. }, Response::Deny) => {
                 p["decision"] = json!(ApprovalDecision::Deny)
             }
+            (InterruptionKind::Approval { .. }, Response::DenyWithReason(reason)) => {
+                if self.client.info()["capabilities"]["approval_refusal_reason"] != true {
+                    return Err(Error::InvalidInput(
+                        "Runtime does not support refusal reasons".into(),
+                    ));
+                }
+                p["decision"] = json!(ApprovalDecision::Deny);
+                p["reason"] = json!(reason);
+            }
             (InterruptionKind::Question { .. }, Response::Answer(a)) => p["answer"] = json!(a),
             _ => {
                 return Err(Error::InvalidInput(
@@ -1070,6 +1102,9 @@ impl Session {
         let mut input = json!({"type":if p.get("decision").is_some(){"approval"}else{"answer"},"interaction_id":interruption.id,"target_session_id":interruption.session_id});
         if let Some(d) = p.get("decision") {
             input["decision"] = d.clone();
+            if let Some(reason) = p.get("reason") {
+                input["reason"] = reason.clone();
+            }
         } else {
             input["text"] = p["answer"].clone();
         }
@@ -1081,6 +1116,19 @@ impl Session {
     pub async fn cancel(&self) -> Result<()> {
         self.client
             .request("run/cancel", json!({"session_id": self.id()}))
+            .await
+            .and_then(check_member_errors)
+    }
+    /// [`Self::cancel`], saying who stopped the reply (`"user"`, `"timeout"`): the journal
+    /// keeps it with each turn stopped, and the `finished` check's reason names it. Up to
+    /// 100 characters, with no personal data (it is refused if it looks like an email
+    /// address or a secret).
+    pub async fn cancel_by(&self, by: impl Into<String>) -> Result<()> {
+        self.client
+            .request(
+                "run/cancel",
+                json!({"session_id": self.id(), "by": by.into()}),
+            )
             .await
             .and_then(check_member_errors)
     }
@@ -1149,6 +1197,47 @@ impl Session {
             _ => "Could not change session approval mode",
         };
         Err(Error::Remote(message.into()))
+    }
+
+    /// Ends the session's conversation after its latest turn, for conversation checks on
+    /// the agent ([`crate::evaluate::ConversationChecks`]): the next turn starts a new one.
+    /// A turn still running ends the conversation when it ends.
+    #[cfg(feature = "evaluations")]
+    pub async fn end_conversation(&self) -> Result<()> {
+        let answer = self
+            .client
+            .request(
+                "observability/conversation-end",
+                json!({"session_id": self.id()}),
+            )
+            .await?;
+        match answer["invalid"].as_str() {
+            Some(message) => Err(Error::InvalidInput(message.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    /// Replaces the labels every later turn of this session carries. Names must be declared
+    /// on the agent ([`super::Harness::declare_labels`]).
+    pub async fn set_labels(
+        &self,
+        labels: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Result<()> {
+        let labels: std::collections::BTreeMap<String, String> = labels
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let answer = self
+            .client
+            .request(
+                "observability/labels-session",
+                json!({"session_id": self.id(), "labels": labels}),
+            )
+            .await?;
+        match answer["invalid"].as_str() {
+            Some(message) => Err(Error::InvalidInput(message.to_owned())),
+            None => Ok(()),
+        }
     }
 
     /// Close the session and its workers. Cancel active turns first.
